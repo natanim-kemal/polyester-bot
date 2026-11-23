@@ -2,21 +2,20 @@ name: keepalive
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
-  actions: write
   contents: read
 
 concurrency:
-  group: polyester-keepalive-2
-  cancel-in-progress: false
+  group: polyester-keepalive
+  cancel-in-progress: true
 
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - name: Configure SSH
         env:
@@ -42,47 +41,6 @@ jobs:
           PORT: ${{ vars.INSTABOX_PORT }}
           USER: ${{ vars.INSTABOX_USER }}
         run: |
-          set -uo pipefail
-          for attempt in 1 2 3 4 5; do
-            if ssh -o BatchMode=yes -o ConnectTimeout=20 -p "$PORT" "$USER@$HOST" '
-              date -u > /var/tmp/keepalive.last
-              hb=$(cat /var/tmp/polyester.heartbeat 2>/dev/null || echo 0)
-              now=$(date +%s)
-              if [ "$hb" -gt 0 ] && [ $((now - hb)) -gt 300 ]; then
-                echo "heartbeat $((now - hb))s old -> restarting polyester-bot"
-                sudo systemctl restart polyester-bot
-                sleep 15
-              fi
-              s=$(systemctl is-active polyester-bot || true)
-              if [ "$s" != active ]; then
-                sudo systemctl restart polyester-bot
-                sleep 15
-                s=$(systemctl is-active polyester-bot || true)
-              fi
-              echo "bot=$s heartbeat_age=$((now - hb))s"
-              [ "$s" = active ]'; then
-              echo "keepalive ok (attempt $attempt)"
-              exit 0
-            fi
-            echo "ssh attempt $attempt failed (machine may be waking up), retrying"
-            sleep 20
-          done
-          echo "keepalive FAILED: sandbox unreachable" >&2
-          exit 1
-
-      - name: Queue the next run
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
           set -euo pipefail
-          sleep 570
-          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            -H "Content-Type: application/json" \
-            -d '{"ref":"main"}' \
-            "https://api.github.com/repos/$REPO/actions/workflows/keepalive.yml/dispatches")
-          echo "next run queued (HTTP $code)"
-          [ "$code" = "204" ]
+          ssh -o BatchMode=yes -o ConnectTimeout=20 -p "$PORT" "$USER@$HOST" \
+            'date -u > /var/tmp/keepalive.last'
