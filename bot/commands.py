@@ -281,8 +281,12 @@ def usdc_mode_cmd():
     global USDC_MODE
     if USDC_MODE:
         clear_usdc_mode()
+        SRC.USDC_MODE = False
+        RUNTIME.update(state="idle")
         return "🟢 USDC MODE OFF | all pairs available again"
     USDC_MODE = True
+    SRC.USDC_MODE = True
+    RUNTIME.update(state="idle")
     try:
         with open(SRC.state_file("USDC_MODE"), "w", encoding="utf-8") as f:
             f.write(str(int(time.time())))
