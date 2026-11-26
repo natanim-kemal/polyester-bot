@@ -54,5 +54,12 @@ jobs:
           PORT: ${{ vars.INSTABOX_PORT }}
         run: |
           set -euo pipefail
-          ssh -o BatchMode=yes -o ConnectTimeout=20 -p "$PORT" "$TARGET_USER@$HOST" \
-            'date -u > /var/tmp/keepalive.last'
+          for attempt in 1 2 3; do
+            if ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+              -p "$PORT" "$TARGET_USER@$HOST" 'date -u > /var/tmp/keepalive.last'; then
+              exit 0
+            fi
+            echo "ssh attempt $attempt failed, retrying"
+            sleep 10
+          done
+          exit 1
