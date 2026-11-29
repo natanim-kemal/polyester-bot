@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/natanim-kemal/polyester-bot/main/polyester-bot.png" alt="Polyester" width="90" height="90" style="border-radius:50%;" />
+<img src="https://raw.githubusercontent.com/natanim-kemal/polyester-bot/main/polyester-bot.webp" alt="Polyester" width="90" height="90" style="border-radius:50%;" />
 
 # Polyester Gap Hunter
 
