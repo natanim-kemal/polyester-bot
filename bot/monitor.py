@@ -76,6 +76,7 @@ FEES = {}
 USDC_MODE = False
 FEES_REFRESH_SECONDS = float(os.environ.get("FEES_REFRESH_SECONDS", "1800"))
 DEPTH_MIN_USD = Decimal(os.environ.get("DEPTH_MIN_USD", "50"))
+ADOPT_MIN_USD = Decimal(os.environ.get("ADOPT_MIN_USD", "5"))
 FALLBACK_SYMBOL = os.environ.get("FALLBACK_SYMBOL", "").strip()
 FALLBACK_MIN_GAP_PCT = Decimal(os.environ.get("FALLBACK_MIN_GAP_PCT", "0.05"))
 FALLBACK_DEPTH_MIN_USD = Decimal(os.environ.get("FALLBACK_DEPTH_MIN_USD", "1000"))
@@ -981,6 +982,11 @@ def rest_asset_balance(base):
     return Decimal(0), Decimal(0)
 
 
+def worth_adopting(qty, price):
+    """Only adopt balances worth at least ADOPT_MIN_USD at the live bid."""
+    return ADOPT_MIN_USD <= 0 or (price > 0 and qty * price >= ADOPT_MIN_USD)
+
+
 async def base_balance(c, sym, m):
     """Total base held (trading) via REST. Raises on failure."""
     base = sym.split("-")[0]
@@ -1056,6 +1062,18 @@ async def main():
                 notify("⚠️", "RESYNC FAILED",
                        "balances unreadable | keeping the position")
                 return [], False
+
+            kept = []
+            for sym, qty in held:
+                try:
+                    bk = await book(c, sym, depth=1)
+                    price = pdec(bk.bids[0].price) if bk.bids else Decimal(0)
+                except Exception as e:
+                    print("adopt price failed:", sym, repr(e), flush=True)
+                    price = Decimal(0)
+                if worth_adopting(qty, price):
+                    kept.append((sym, qty))
+            held = kept
 
             left = []
             for attempt in range(4):
@@ -1359,6 +1377,9 @@ async def main():
                             if r.get("symbol") == QUOTE or qty <= 0:
                                 continue
                             if psym not in pairs or dust.get(psym) == qty:
+                                continue
+                            live = next((x for x in rows if x[1] == psym), None)
+                            if live is None or not worth_adopting(qty, live[2]):
                                 continue
                             held.append(r)
                         if held and not adopt_q:

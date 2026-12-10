@@ -68,6 +68,7 @@ The ones that matter most:
 |---|---|---|
 | `GAP_MIN_PCT` | fee-driven (`0.11`) | spread to take in gap mode |
 | `DEPTH_MIN_USD` | `50` | min depth each side to enter |
+| `ADOPT_MIN_USD` | `5` | min balance value to adopt at startup |
 | `BETTER_ASKS_LIMIT` / `BIDS_LIMIT` | `1` | better prices beating ours to trigger a chase |
 | `PERSIST_SECONDS` | `60` | how long those must hold |
 | `SAT_PENNY_AFTER` / `SAT_TAKER_AFTER` | `2` / `4` | fallback-ladder triggers |

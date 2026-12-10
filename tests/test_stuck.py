@@ -7,7 +7,7 @@ forever. Three things keep that from happening:
 
   1. a filled order wins over a lagging balance read,
   2. the sell side waits out the lag instead of calling the cycle done,
-  3. an idle bot re-adopts balances it is not managing.
+  3. an idle bot re-adopts balances worth selling.
 
 Usage:  python tests/test_stuck.py [path-to-monitor.py]
 Exit 0 = pass, Exit 1 = fail
@@ -94,7 +94,8 @@ async def fake_base_balance(c, sym, m):
 
 
 async def fake_scan_books(c, pairs):
-    return []
+    return [(Decimal("0.01"), "ARB-USDT", Decimal("0.1672"), Decimal("0.1674"),
+             Decimal("5000"), Decimal("5000"))]
 
 
 META = {"ARB-USDT": {"tick": Decimal("0.0001"), "step": Decimal("0.1"),
@@ -136,7 +137,8 @@ def build_ns():
         "place_tp_trigger": fake_place_tp_trigger,
         "meta": META,
         "QUOTE": "USDT", "GAP_MIN_PCT": Decimal("0.21"),
-        "DEPTH_MIN_USD": Decimal("50"), "SCAN_SECONDS": 10.0,
+        "DEPTH_MIN_USD": Decimal("50"), "ADOPT_MIN_USD": Decimal("5"),
+        "SCAN_SECONDS": 10.0,
         "FALLBACK_MIN_GAP_PCT": Decimal("0.05"), "FALLBACK_DEPTH_MIN_USD": Decimal("1000"),
         "FALLBACK_SYMBOL": "", "FALLBACK_COOLDOWN": 60.0, "FALLBACK_PENNY": False,
         "BALANCE_GRACE": 120.0, "BUY_TIMEOUT_SECONDS": 180.0,
@@ -144,7 +146,7 @@ def build_ns():
         "FEE_BUFFER": Decimal("1.0015"), "next_scan": 0.0, "next_fallback": 0.0,
         "next_block_alert": 0.0,
     }
-    for fn in ("pdec", "floor_step", "money", "num", "notify"):
+    for fn in ("pdec", "floor_step", "money", "num", "notify", "worth_adopting"):
         exec(compile(seg([top_func(fn)]), "<%s>" % fn, "exec"), ns)
     return ns
 
