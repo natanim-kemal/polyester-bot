@@ -5,6 +5,7 @@ is busy or wedged. It answers only TELEGRAM_CHAT_ID; silence means the bot
 process or host is gone. Commands never place orders.
 """
 
+import inspect
 import json
 import os
 import threading
@@ -17,6 +18,7 @@ VOLUME = {}
 RUNTIME = {}
 SRC = None
 COMMANDS = {}
+PENDING = []
 STOP_REQUESTED = False
 STOP_EXPIRE_HOURS = float(os.environ.get("STOP_EXPIRE_HOURS", "24"))
 
@@ -81,12 +83,13 @@ def parse(text):
     return name, rest.strip()
 
 
-def reply(name):
+def reply(name, arg=""):
     item = COMMANDS.get(name)
     if item is None:
         return "unknown command" + (" | /help" if "help" in COMMANDS else "")
     try:
-        return item[1]()
+        fn = item[1]
+        return fn(arg) if inspect.signature(fn).parameters else fn()
     except Exception as e:
         print("command failed:", name, repr(e), flush=True)
         return f"command failed: {e}"
@@ -288,6 +291,90 @@ def usdc_mode_cmd():
     return "🟢 USDC MODE ON | full balance | buy at best bid, sell at best ask | x3 timeout"
 
 
+@command("pnl", "/pnl - today and 7d realised P&L, fees and drawdown")
+def pnl():
+    p = SRC.PNL
+    if p.get("error") and not p.get("today"):
+        return f"📈 P&L\nunavailable: {p['error']}"
+    today, stats = p.get("today"), p.get("stats")
+    lines = ["📈 P&L"]
+    if today is not None:
+        value = today.pnl_usd if today.pnl_usd is not None else today.realized_pnl_usd
+        lines.append(f"today {SRC.money(value)} | realised "
+                     f"{SRC.money(today.realized_pnl_usd)} | fees "
+                     f"{SRC.money(today.fees_usd)} | vol "
+                     f"{SRC.money(today.volume_usd)}")
+    if stats is not None:
+        line = (f"7d {stats.trade_count} trades | vol "
+                f"{SRC.money(stats.volume_usd)} | realised "
+                f"{SRC.money(stats.realized_pnl_usd)}")
+        if stats.return_pct is not None:
+            line += f" | return {stats.return_pct:.2f}%"
+        if stats.max_drawdown_pct is not None:
+            line += f" | max dd {stats.max_drawdown_pct:.2f}%"
+        lines.append(line)
+    if p.get("at"):
+        lines.append(f"read {age_text(time.time() - p['at'])} ago")
+    return "\n".join(lines)
+
+
+@command("dust", "/dust - balances too small to adopt, and the sweep target")
+def dust():
+    d = SRC.DUST
+    if d.get("error") and not d.get("rows"):
+        return f"🧹 DUST\nunavailable: {d['error']}"
+    lines = ["🧹 DUST"]
+    eligible = 0
+    for b in d.get("rows") or []:
+        name = SRC.ASSETS.get(b.asset_id, str(b.asset_id))
+        value = SRC.money(b.usd_value) if b.usd_value is not None else "?"
+        lines.append(f"{name} {SRC.num(SRC.pdec(b.quantity))} | {value} | "
+                     f"{b.eligibility}")
+        if b.eligibility == "eligible":
+            eligible += 1
+    if len(lines) == 1:
+        lines.append("no dust")
+    target = SRC.ASSETS.get(d.get("target"), d.get("target") or "?")
+    lines.append(f"{len(d.get('rows') or [])} balances | {eligible} eligible | "
+                 f"fee {(d.get('fee_bps') or 0) / 100:.2f}% | target {target}")
+    state = "sweep on" if SRC.DUST_SWEEP else "sweep off"
+    if d.get("denied"):
+        state += " | CONVERT_DUST missing"
+    lines.append(state)
+    return "\n".join(lines)
+
+
+@command("alerts", "/alerts - armed and triggered price alerts")
+def alerts():
+    a = SRC.ALERTS
+    if a.get("error") and not a.get("rows"):
+        return f"🔔 ALERTS\nunavailable: {a['error']}"
+    rows = a.get("rows") or []
+    if not rows:
+        return "🔔 ALERTS\nno active alerts"
+    lines = ["🔔 ALERTS"]
+    for al in rows:
+        px = SRC.pdec(al.price) if al.price is not None else Decimal(0)
+        armed = "armed" if al.armed else al.status
+        lines.append(f"{al.symbol} {al.direction} {SRC.num(px)} | {armed} | "
+                     f"{al.alert_id}")
+    return "\n".join(lines)
+
+
+@command("alert", "/alert SYMBOL above|below PRICE - arm a server-side price alert")
+def alert_cmd(arg=""):
+    PENDING.append(("alert", arg))
+    return f"🔔 ALERT QUEUED | {arg}".rstrip()
+
+
+@command("unalert", "/unalert ALERT_ID - cancel a price alert")
+def unalert_cmd(arg=""):
+    if not arg.strip():
+        return "usage: /unalert ALERT_ID"
+    PENDING.append(("unalert", arg))
+    return f"🔕 CANCEL QUEUED | {arg.strip()}"
+
+
 @command("help", "/help - this list")
 def help_():
     rows = ["🧭 COMMANDS"]
@@ -368,9 +455,9 @@ def _handle(update):
     msg = update.get("message") or {}
     if not _allowed(msg):
         return
-    name, _ = parse(msg.get("text") or "")
+    name, rest = parse(msg.get("text") or "")
     if name:
-        _send(reply(name))
+        _send(reply(name, rest))
 
 
 def _drain(offset):
