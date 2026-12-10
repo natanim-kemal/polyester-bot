@@ -670,7 +670,7 @@ async def preflight_buy(c, sym, side, qty, price):
     """Ask the exchange whether the buy would be admissible. Fail-open: only
     a clear rejection blocks; an outage proceeds."""
     try:
-        res = await c.orders.preview_order(symbol=sym, side=side,
+        res = await c.orders.preview(symbol=sym, side=side,
                                            order_type="limit", tif="gtc",
                                            qty=format(qty, "f"),
                                            price=format(price, "f"))

@@ -1,6 +1,6 @@
 """Pre-flight check before a buy hits the exchange.
 
-preview_order tells us the order would be admissible before we spend the
+preview tells us the order would be admissible before we spend the
 round trip. The fail-safe is fail-open: an unreachable pre-flight never
 blocks a trade, only a clear rejection does.
 
@@ -60,14 +60,14 @@ class FakePreview:
 class FakeOrders:
     def __init__(self, preview=None, raise_preview=False):
         self.calls = []
-        self.preview = preview
+        self.result = preview
         self.raise_preview = raise_preview
 
-    async def preview_order(self, **kwargs):
+    async def preview(self, **kwargs):
         if self.raise_preview:
             raise RuntimeError("pre-flight down")
         self.calls.append(kwargs)
-        return self.preview
+        return self.result
 
 
 class FakeC:
