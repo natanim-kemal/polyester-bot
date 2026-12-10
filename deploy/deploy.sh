@@ -10,6 +10,8 @@ find "$APP_DIR" -maxdepth 1 -name '*.py' -delete
 cp "$REPO_ROOT"/bot/*.py "$APP_DIR"/
 chmod +x "$APP_DIR"/*.py
 
+uv pip install --python "$APP_DIR/.venv/bin/python" "polyester-sdk==0.34.0"
+
 sudo install -m 644 "$REPO_ROOT/deploy/polyester-bot.service" /etc/systemd/system/polyester-bot.service
 sudo install -m 644 "$REPO_ROOT/deploy/polyester-claim.service" /etc/systemd/system/polyester-claim.service
 sudo install -m 644 "$REPO_ROOT/deploy/polyester-claim.timer" /etc/systemd/system/polyester-claim.timer
