@@ -303,6 +303,82 @@ check("fees shows the gap floor and pair count",
 monitor.FEES = old_fees
 commands.VOLUME.clear()
 
+today = type("PnL", (), {
+    "pnl_usd": Decimal("12.34"), "realized_pnl_usd": Decimal("10"),
+    "fees_usd": Decimal("1.5"), "volume_usd": Decimal("500")})()
+stats = type("Stats", (), {
+    "trade_count": 7, "volume_usd": Decimal("4200"),
+    "realized_pnl_usd": Decimal("9.5"), "return_pct": Decimal("1.25"),
+    "max_drawdown_pct": Decimal("0.8")})()
+old_pnl = dict(monitor.PNL)
+monitor.PNL.clear()
+monitor.PNL.update(today=today, stats=stats, at=time.time())
+text = commands.reply("pnl")
+check("pnl shows today's money line",
+      "today 12.34 | realised 10.00 | fees 1.50 | vol 500.00" in text, text)
+check("pnl shows the 7d stats",
+      "7d 7 trades | vol 4,200.00 | realised 9.50" in text, text)
+check("pnl shows return and drawdown",
+      "return 1.25%" in text and "max dd 0.80%" in text, text)
+monitor.PNL.clear()
+monitor.PNL["error"] = "Pnl/Get refused"
+check("an unread pnl says so", "unavailable: Pnl/Get refused" in commands.reply("pnl"))
+monitor.PNL.clear()
+monitor.PNL.update(old_pnl)
+
+dust = type("Dust", (), {
+    "asset_id": 3, "quantity": Decimal("0.0001"),
+    "eligibility": "eligible", "usd_value": Decimal("2.5")})()
+old_dust = dict(monitor.DUST)
+old_assets = dict(monitor.ASSETS)
+monitor.ASSETS.update({1: "USDT", 3: "BTC"})
+monitor.DUST.clear()
+monitor.DUST.update(rows=[dust], fee_bps=200, target=1, at=time.time(), denied=False)
+text = commands.reply("dust")
+check("dust lists the balance with its value and eligibility",
+      "BTC 0.0001 | 2.50 | eligible" in text, text)
+check("dust shows the eligibility count and fee",
+      "1 balances | 1 eligible | fee 2.00% | target USDT" in text, text)
+check("dust shows the sweep is on", "sweep on" in text, text)
+monitor.DUST["denied"] = True
+check("a missing scope is named", "CONVERT_DUST missing" in commands.reply("dust"))
+monitor.DUST["rows"] = []
+monitor.DUST["error"] = "Dust/ListBalances refused"
+check("an unread dust list says so",
+      "unavailable: Dust/ListBalances refused" in commands.reply("dust"))
+monitor.DUST.clear()
+monitor.DUST.update(old_dust)
+monitor.ASSETS.clear()
+monitor.ASSETS.update(old_assets)
+
+alert = type("Alert", (), {
+    "symbol": "BTC-USDT", "direction": "above", "price": Decimal("90000"),
+    "armed": True, "status": "active", "alert_id": "al-1"})()
+old_alerts = {k: v for k, v in monitor.ALERTS.items()}
+monitor.ALERTS["rows"] = [alert]
+monitor.ALERTS.pop("error", None)
+text = commands.reply("alerts")
+check("alerts lists the armed condition and id",
+      "BTC-USDT above 90,000 | armed | al-1" in text, text)
+monitor.ALERTS["rows"] = []
+check("an empty alert list says so", "no active alerts" in commands.reply("alerts"))
+monitor.ALERTS.clear()
+monitor.ALERTS.update(old_alerts)
+monitor.ALERTS.setdefault("seen", set())
+
+commands.PENDING.clear()
+check("alert queues for the loop thread",
+      "ALERT QUEUED" in commands.reply("alert", "BTC above 90000")
+      and commands.PENDING[-1] == ("alert", "BTC above 90000"))
+check("unalert queues for the loop thread",
+      "CANCEL QUEUED" in commands.reply("unalert", "al-1")
+      and commands.PENDING[-1] == ("unalert", "al-1"))
+check("unalert needs an id", commands.reply("unalert", "").startswith("usage:"))
+commands.PENDING.clear()
+check("alert commands are in the menu",
+      {c["command"] for c in commands.command_menu()} >=
+      {"alert", "unalert", "alerts", "pnl", "dust"})
+
 text = commands.reply("help")
 check("help lists every command",
       all(f"/{name}" in text for name in
