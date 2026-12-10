@@ -58,7 +58,11 @@ class FakeBook:
 class FakeTriggers:
     def __init__(self, fail=False):
         self.creates = []
+        self.ocos = []
         self.cancels = []
+        self.oco_cancels = []
+        self.batches = []
+        self.rows = []
         self.fail = fail
 
     async def create(self, **kwargs):
@@ -67,10 +71,34 @@ class FakeTriggers:
         self.creates.append(kwargs)
         return type("R", (), {"trigger_id": 4242, "status": "created"})()
 
+    async def create_oco(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("triggers unavailable")
+        self.ocos.append(kwargs)
+        return type("R", (), {"order_list_id": "ol-1",
+                              "client_list_id": kwargs.get("client_list_id"),
+                              "take_profit_trigger_id": "t1",
+                              "stop_loss_trigger_id": "t2"})()
+
     async def cancel(self, trigger_id=None):
         if self.fail:
             raise RuntimeError("triggers unavailable")
         self.cancels.append(trigger_id)
+
+    async def cancel_oco(self, order_list_id=None):
+        if self.fail:
+            raise RuntimeError("triggers unavailable")
+        self.oco_cancels.append(order_list_id)
+
+    async def batch_cancel(self, trigger_ids=None):
+        if self.fail:
+            raise RuntimeError("triggers unavailable")
+        self.batches.extend(trigger_ids or [])
+
+    async def list(self, **kwargs):
+        if self.fail:
+            raise RuntimeError("triggers unavailable")
+        return type("L", (), {"triggers": self.rows})()
 
 
 class FakeC:
@@ -147,6 +175,101 @@ c = FakeC()
 res = asyncio.run(monitor.place_tp_trigger(c, new_pos(Decimal("0.1673")), M))
 monitor.TP_TRIGGER_PCT = old_pct
 check("TP_TRIGGER_PCT=0 arms nothing", res is None and c.triggers.creates == [])
+
+monitor.TP_TRIGGER_PCT = Decimal("0")
+monitor.STOP_TRIGGER_PCT = Decimal("1.5")
+c = FakeC()
+pos = new_pos(Decimal("0.1673"))
+res = asyncio.run(monitor.place_tp_trigger(c, pos, M))
+cr = c.triggers.creates[0] if c.triggers.creates else {}
+check("a stop alone arms a stop_loss sell",
+      res is not None and cr.get("trigger_type") == "stop_loss"
+      and cr.get("side") == "sell", str(cr))
+check("the stop sits STOP_TRIGGER_PCT below entry",
+      cr.get("trigger_price") == str(Decimal("0.1673")
+                                    * (1 - Decimal("1.5") / 100)),
+      str(cr.get("trigger_price")))
+
+monitor.TP_TRIGGER_PCT = Decimal("2.0")
+c = FakeC()
+pos = new_pos(Decimal("0.1673"))
+res = asyncio.run(monitor.place_tp_trigger(c, pos, M))
+oco = c.triggers.ocos[0] if c.triggers.ocos else {}
+check("both legs arm one OCO", len(c.triggers.ocos) == 1
+      and not c.triggers.creates, str(oco))
+check("the OCO carries a market take-profit above entry",
+      oco.get("take_profit", {}).get("order_type") == "market"
+      and oco["take_profit"]["trigger_price"]
+      == str(Decimal("0.1673") * (1 + Decimal("2.0") / 100)), str(oco))
+check("the OCO carries a market stop below entry",
+      oco.get("stop_loss", {}).get("order_type") == "market"
+      and oco["stop_loss"]["trigger_price"]
+      == str(Decimal("0.1673") * (1 - Decimal("1.5") / 100)), str(oco))
+check("the OCO id is kept on the position",
+      pos.get("oco_id") == "ol-1" and pos.get("tp_tid") is None)
+check("the OCO client id is ours",
+      str(oco.get("client_list_id") or "").startswith("gap1-tp-"),
+      str(oco.get("client_list_id")))
+monitor.STOP_TRIGGER_PCT = Decimal("0")
+monitor.TP_TRIGGER_PCT = old_pct
+
+
+def trig(order_list_id, trigger_id, status):
+    return type("T", (), {"order_list_id": order_list_id,
+                          "trigger_id": trigger_id, "status": status,
+                          "client_trigger_id": "gap1-tp-" + str(trigger_id),
+                          "client_list_id": ""})()
+
+
+pos = {"oco_id": "ol-1", "tp_tid": None}
+c = FakeC()
+c.triggers.rows = [trig("ol-1", "t1", "completed"),
+                   trig("ol-1", "t2", "canceled")]
+check("one completed OCO leg reads completed",
+      asyncio.run(monitor.trigger_state(c, pos)) == "completed")
+c.triggers.rows = [trig("ol-1", "t1", "canceled"),
+                   trig("ol-1", "t2", "canceled")]
+check("a fully canceled OCO reads canceled",
+      asyncio.run(monitor.trigger_state(c, pos)) == "canceled")
+c.triggers.rows = [trig("ol-1", "t1", "armed"),
+                   trig("ol-1", "t2", "armed")]
+check("an armed OCO reads armed",
+      asyncio.run(monitor.trigger_state(c, pos)) == "armed")
+pos = {"oco_id": None, "tp_tid": "4242"}
+c.triggers.rows = [trig("", "4242", "completed")]
+check("a single completed trigger reads completed",
+      asyncio.run(monitor.trigger_state(c, pos)) == "completed")
+c.triggers.rows = []
+check("an unreadable state reads none",
+      asyncio.run(monitor.trigger_state(c, pos)) is None)
+check("a broken trigger list reads none",
+      asyncio.run(monitor.trigger_state(FakeC(fail=True), pos)) is None)
+
+pos = {"oco_id": None, "tp_tid": "4242"}
+c = FakeC()
+c.triggers.rows = [trig("", "4242", "armed")]
+check("cancel_our_triggers does one cancel for one id",
+      asyncio.run(monitor.cancel_our_triggers(c)) == 1
+      and c.triggers.cancels == ["4242"])
+c = FakeC()
+c.triggers.rows = [type("T", (), {"order_list_id": "", "trigger_id": "1",
+                                  "client_trigger_id": "gap1-tp-a",
+                                  "client_list_id": ""}),
+                   type("T", (), {"order_list_id": "ol-9", "trigger_id": "2",
+                                  "client_trigger_id": "",
+                                  "client_list_id": "gap1-tp-b"}),
+                   type("T", (), {"order_list_id": "", "trigger_id": "3",
+                                  "client_trigger_id": "manual-1",
+                                  "client_list_id": ""})]
+check("cancel_our_triggers batches our ids and leaves manual ones",
+      asyncio.run(monitor.cancel_our_triggers(c)) == 2
+      and sorted(c.triggers.batches) == ["1", "2"], str(c.triggers.batches))
+
+pos = {"oco_id": "ol-1", "tp_tid": None}
+c = FakeC()
+asyncio.run(monitor.cancel_tp_trigger(c, pos))
+check("disarm cancels the whole OCO",
+      c.triggers.oco_cancels == ["ol-1"] and pos["oco_id"] is None)
 
 orders = [
     {"clientOrderId": "gap1-s-01", "symbol": "ARB-USDT"},
