@@ -42,6 +42,7 @@ jobs:
           python3 tests/test_freeze_detect.py
           python3 tests/test_paths.py
           python3 tests/test_stuck.py
+          python3 tests/test_adopt_floor.py
           python3 tests/test_setup.py
           python3 tests/test_fees.py
           python3 tests/test_chase.py
