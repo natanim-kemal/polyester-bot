@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 
 import nacl.signing
@@ -92,6 +93,11 @@ CHURN_SHORTLIST = int(os.environ.get("CHURN_SHORTLIST", "3"))
 CHASE_MIN_CYCLE_SECONDS = float(os.environ.get("CHASE_MIN_CYCLE_SECONDS", "180"))
 MID_EMA = {}
 EMERGENCY = {}
+PNL = {}
+ALERTS = {"rows": [], "at": 0.0, "seen": set()}
+DUST = {"rows": [], "at": 0.0, "denied": False, "gross": Decimal(0),
+        "fee_bps": 0}
+ASSETS = {}
 EMERGENCY_MIN_MOVE_PCT = float(os.environ.get("EMERGENCY_MIN_MOVE_PCT", "20"))
 EMERGENCY_COOLDOWN = float(os.environ.get("EMERGENCY_COOLDOWN_SECONDS", "300"))
 FALLBACK_COOLDOWN = float(os.environ.get("FALLBACK_COOLDOWN", "60"))
@@ -100,6 +106,12 @@ SAT_PENNY_AFTER = int(os.environ.get("SAT_PENNY_AFTER", "2"))
 SAT_TAKER_AFTER = int(os.environ.get("SAT_TAKER_AFTER", "4"))
 FALLBACK_BUY_TIMEOUT = float(os.environ.get("FALLBACK_BUY_TIMEOUT", "60"))
 TP_TRIGGER_PCT = Decimal(os.environ.get("TP_TRIGGER_PCT", "0"))
+STOP_TRIGGER_PCT = Decimal(os.environ.get("STOP_TRIGGER_PCT", "0"))
+DUST_SWEEP = os.environ.get("DUST_SWEEP", "1") == "1"
+DUST_TARGET_ID = int(os.environ.get("DUST_TARGET_ID", "1"))
+DUST_REFRESH_SECONDS = float(os.environ.get("DUST_REFRESH_SECONDS", "3600"))
+PNL_REFRESH_SECONDS = float(os.environ.get("PNL_REFRESH_SECONDS", "900"))
+ALERTS_REFRESH_SECONDS = float(os.environ.get("ALERTS_REFRESH_SECONDS", "300"))
 SCAN_SECONDS = float(os.environ.get("SCAN_SECONDS", "10"))
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "2"))
 PERSIST_SECONDS = float(os.environ.get("PERSIST_SECONDS", "60"))
@@ -458,9 +470,12 @@ async def chase_buy(c, pos, m, now):
 
 
 async def place_tp_trigger(c, pos, m):
-    """Arm a server-side take-profit sell: the exchange dumps the position
-    itself when price rallies TP_TRIGGER_PCT above entry, bot frozen or not."""
-    if TP_TRIGGER_PCT <= 0:
+    """Arm server-side exits: an OCO when take-profit and stop are both set,
+    else whichever one is. The exchange closes the position itself, bot
+    frozen or not, and reserves the qty, so the bot stops posting its ask."""
+    tp_on = TP_TRIGGER_PCT > 0
+    sl_on = STOP_TRIGGER_PCT > 0
+    if not tp_on and not sl_on:
         return None
     sym = pos["symbol"]
     qty = floor_step(pos.get("qty") or Decimal(0), m["step"])
@@ -477,24 +492,41 @@ async def place_tp_trigger(c, pos, m):
             return None
     if ref <= 0:
         return None
-    tp = ref * (1 + TP_TRIGGER_PCT / 100)
-    if qty * tp < m["min_notional"]:
+    tp = ref * (1 + TP_TRIGGER_PCT / 100) if tp_on else None
+    sl = ref * (1 - STOP_TRIGGER_PCT / 100) if sl_on else None
+    exit_px = tp if tp is not None else sl
+    if qty * exit_px < m["min_notional"]:
         return None
     cid = "gap1-tp-" + uuid.uuid4().hex[:12]
     try:
-        res = await c.triggers.create(symbol=sym, trigger_type="take_profit",
+        if tp_on and sl_on:
+            res = await c.triggers.create_oco(
+                symbol=sym, side="sell", qty=format(qty, "f"),
+                take_profit={"trigger_price": format(tp, "f"),
+                             "order_type": "market"},
+                stop_loss={"trigger_price": format(sl, "f"),
+                           "order_type": "market"},
+                client_list_id=cid)
+            pos["oco_id"] = getattr(res, "order_list_id", None)
+            pos["tp_tid"] = None
+            notify("🛡️", "OCO ARMED",
+                   f"{sym} | TP {num(tp)} | SL {num(sl)} | qty {num(qty)}")
+            return res
+        kind = "take_profit" if tp_on else "stop_loss"
+        res = await c.triggers.create(symbol=sym, trigger_type=kind,
                                       side="sell", qty=format(qty, "f"),
-                                      trigger_price=format(tp, "f"),
+                                      trigger_price=format(exit_px, "f"),
                                       order_type="market",
                                       client_trigger_id=cid)
-        pos["tp_cid"] = cid
         pos["tp_tid"] = getattr(res, "trigger_id", None)
-        notify("🎯", "TP ARMED",
-               f"{sym} | exchange sells {num(qty)} @ {num(tp)} "
+        pos["oco_id"] = None
+        label = "TP" if tp_on else "SL"
+        notify("🎯", f"{label} ARMED",
+               f"{sym} | exchange sells {num(qty)} @ {num(exit_px)} "
                f"| entry {num(ref)}")
         return res
     except Exception as e:
-        print("tp trigger failed:", repr(e), flush=True)
+        print("protection trigger failed:", repr(e), flush=True)
         return None
 
 
@@ -517,8 +549,39 @@ async def cancel_stale_symbol_orders(c, sym):
         return 0
 
 
+async def trigger_state(c, pos):
+    """Status of the armed exit: completed, canceled, armed, or None when the
+    exchange cannot say."""
+    try:
+        if pos.get("oco_id"):
+            page = await c.triggers.list(order_list_id=pos["oco_id"], limit=10)
+        else:
+            page = await c.triggers.list(limit=200)
+    except Exception as e:
+        print("trigger status failed:", repr(e), flush=True)
+        return None
+    rows = [t for t in (page.triggers or [])
+            if (pos.get("oco_id") and str(t.order_list_id) == str(pos["oco_id"]))
+            or (pos.get("tp_tid") and str(t.trigger_id) == str(pos["tp_tid"]))]
+    if not rows:
+        return None
+    states = {t.status for t in rows}
+    if states & {"completed", "running"}:
+        return "completed"
+    if states <= {"canceled", "failed", "paused"}:
+        return "canceled"
+    return "armed"
+
+
 async def cancel_tp_trigger(c, pos):
     """Best-effort disarm once the cycle closes."""
+    oid = pos.get("oco_id")
+    if oid is not None:
+        try:
+            await c.triggers.cancel_oco(order_list_id=oid)
+        except Exception:
+            pass
+        pos["oco_id"] = None
     tid = pos.get("tp_tid")
     if tid is not None:
         try:
@@ -526,6 +589,30 @@ async def cancel_tp_trigger(c, pos):
         except Exception:
             pass
         pos["tp_tid"] = None
+
+
+async def cancel_our_triggers(c):
+    """Cancel every gap1- trigger the account still has, e.g. a stale TP that
+    survived a restart or a freeze; manual triggers stay untouched."""
+    try:
+        page = await c.triggers.list(limit=200)
+    except Exception as e:
+        print("trigger list failed:", repr(e), flush=True)
+        return 0
+    ids = [t.trigger_id for t in (page.triggers or [])
+           if str(t.client_trigger_id or "").startswith("gap1-")
+           or str(t.client_list_id or "").startswith("gap1-")]
+    if not ids:
+        return 0
+    try:
+        if len(ids) == 1:
+            await c.triggers.cancel(trigger_id=ids[0])
+        else:
+            await c.triggers.batch_cancel(trigger_ids=ids)
+        return len(ids)
+    except Exception as e:
+        print("trigger sweep failed:", repr(e), flush=True)
+        return 0
 
 
 CHASE_SCORES = {}
@@ -743,9 +830,18 @@ async def equity_report(c):
         except (OSError, ValueError, KeyError):
             pass
         delta = f" | 24h {total - prev:+.2f} USDT" if prev is not None else " | no prior snapshot"
+        await refresh_pnl(c)
+        today = PNL.get("today")
+        pnl_line = ""
+        if today is not None:
+            pnl = today.pnl_usd if today.pnl_usd is not None else today.realized_pnl_usd
+            pnl_line = (f"today P&L {money(pnl)} | realized "
+                        f"{money(today.realized_pnl_usd)} | fees "
+                        f"{money(today.fees_usd)}")
         notify("📈", "EQUITY",
                f"total {money(total)} USDT{delta}",
-               " | ".join(parts) or "all in USDT")
+               " | ".join(parts) or "all in USDT",
+               pnl_line)
         try:
             with open(state_file("equity_state.json"), "w",
                       encoding="utf-8") as f:
@@ -805,17 +901,172 @@ async def scan_books(c, pairs):
     return rows
 
 
+def last_closed(candles):
+    for cd in sorted(list(candles or []), key=lambda x: x.ts_sec, reverse=True):
+        if getattr(cd, "is_closed", True):
+            px = Decimal(cd.close)
+            if px > 0:
+                return px
+    return None
+
+
 async def fair_close(c, sym):
-    """Last closed 1h candle close; None when unavailable."""
+    """Fair price from the pair's last closed 1h candle. When the exchange's
+    index price disagrees beyond FAIR_MAX_DRIFT_PCT the pair is trading away
+    from its reference, so the index wins."""
+    pair = None
     try:
         cr = await c.market_data.get_candles(symbol=sym, timeframe="1h", limit=3)
-        for cd in sorted(list(cr.candles), key=lambda x: x.ts_sec, reverse=True):
-            if getattr(cd, "is_closed", False):
-                px = Decimal(cd.close)
-                return px if px > 0 else None
+        pair = last_closed(cr.candles)
     except Exception as e:
         print("fair price failed:", sym, repr(e), flush=True)
-    return None
+    index = None
+    try:
+        cr = await c.market_data.get_index_price_candles(
+            symbol=sym, timeframe="1h", limit=3)
+        index = last_closed(cr.candles)
+    except AttributeError:
+        pass
+    except Exception as e:
+        print("index price failed:", sym, repr(e), flush=True)
+    if pair is None:
+        return index
+    if index is not None and abs(pair / index - 1) * 100 > FAIR_MAX_DRIFT_PCT:
+        return index
+    return pair
+
+
+async def refresh_pnl(c):
+    """Cache today and 7d P&L for /pnl and the daily equity line."""
+    try:
+        today = await c.pnl.get(window="today")
+        stats = await c.pnl.get_trading_statistics(window="7d")
+        PNL.update(at=time.time(), today=today, stats=stats, error=None)
+    except Exception as e:
+        PNL["error"] = str(e)
+        print("pnl refresh failed:", repr(e), flush=True)
+
+
+async def refresh_dust(c, sweep=False):
+    """Cache dust balances for /dust and, on boot/resync, convert the ones the
+    bot will never adopt. One quote covers every eligible balance, so the
+    sweep only runs when all of them sit under ADOPT_MIN_USD; a balance above
+    it is left untouched and reported. Quote and convert need the CONVERT_DUST
+    scope, so a denied key is remembered for the session."""
+    try:
+        d = await c.dust_conversions.list_balances(target_asset_id=DUST_TARGET_ID)
+    except Exception as e:
+        DUST["error"] = str(e)
+        print("dust read failed:", repr(e), flush=True)
+        return
+    DUST.update(at=time.time(), rows=list(d.balances), gross=d.gross_usd,
+                fee_bps=d.fee_bps, error=None,
+                target=d.target_asset_id, available=d.target_available)
+    if not sweep or not DUST_SWEEP or DUST.get("denied"):
+        return
+    eligible = [b for b in d.balances if b.eligibility == "eligible"]
+    if not eligible or not d.target_available:
+        return
+    if any(b.usd_value is None for b in eligible):
+        return
+    above = [b for b in eligible if b.usd_value >= ADOPT_MIN_USD]
+    if above:
+        if not DUST.get("held_noted"):
+            DUST["held_noted"] = True
+            notify("🧹", "DUST HELD",
+                   ", ".join(f"{ASSETS.get(b.asset_id, b.asset_id)} "
+                             f"{money(b.usd_value)}" for b in above),
+                   f"at or above the {money(ADOPT_MIN_USD)} adopt floor | "
+                   f"nothing converted")
+        return
+    try:
+        q = await c.dust_conversions.quote(target_asset_id=DUST_TARGET_ID)
+    except Exception as e:
+        print("dust quote failed:", repr(e), flush=True)
+        if "CONVERT_DUST" in str(e):
+            DUST["denied"] = True
+            notify("🧹", "DUST SWEEP OFF",
+                   "API key lacks CONVERT_DUST | add it on the exchange")
+        return
+    if not q.quote_id:
+        return
+    try:
+        conv = await c.dust_conversions.convert(
+            quote_id=q.quote_id,
+            idempotency_key="gap1-dust-" + uuid.uuid4().hex[:12])
+    except Exception as e:
+        print("dust convert failed:", repr(e), flush=True)
+        return
+    payout = pdec(q.payout) if q.payout is not None else Decimal(0)
+    notify("🧹", "DUST CONVERTED",
+           f"{len(q.balances)} balance(s) | {money(q.gross_usd)} USD gross | "
+           f"fee {q.fee_bps / 100:.2f}%",
+           f"payout {num(payout)} (asset {q.target_asset_id}) | "
+           f"{conv.state}")
+
+
+async def refresh_alerts(c):
+    """Cache alerts for /alerts and relay newly triggered ones to Telegram."""
+    try:
+        page = await c.alerts.list(statuses=["active", "triggered"], limit=100)
+    except Exception as e:
+        ALERTS["error"] = str(e)
+        print("alerts refresh failed:", repr(e), flush=True)
+        return
+    rows = list(page.alerts or [])
+    ALERTS.update(at=time.time(), rows=rows, error=None)
+    now = datetime.now(timezone.utc)
+    for a in rows:
+        if a.status != "triggered" or a.alert_id in ALERTS["seen"]:
+            continue
+        stamp = getattr(a, "triggered_at", None)
+        try:
+            if stamp is not None and (now - stamp).total_seconds() > 86400:
+                ALERTS["seen"].add(a.alert_id)
+                continue
+        except TypeError:
+            pass
+        ALERTS["seen"].add(a.alert_id)
+        px = pdec(a.triggered_price or a.price)
+        notify("🔔", "ALERT TRIGGERED",
+               f"{a.symbol} {a.direction} {num(px)}",
+               f"alert {a.alert_id}")
+
+
+async def handle_pending(c):
+    """Run Telegram commands that need the async client (alert create/cancel)."""
+    while True:
+        try:
+            action, arg = tg.PENDING.pop(0)
+        except IndexError:
+            return
+        try:
+            if action == "alert":
+                await arm_alert(c, arg)
+            elif action == "unalert":
+                await c.alerts.cancel(alert_id=arg.strip())
+                tg._send(f"🔕 ALERT CANCELLED | {arg.strip()}")
+        except Exception as e:
+            tg._send(f"⚠️ {action} failed: {e}")
+
+
+async def arm_alert(c, arg):
+    parts = (arg or "").split()
+    if len(parts) != 3:
+        tg._send("usage: /alert SYMBOL above|below PRICE")
+        return
+    sym, direction, price = parts[0].upper(), parts[1].lower(), parts[2]
+    if "-" not in sym:
+        sym += "-" + QUOTE
+    if direction not in ("above", "below"):
+        tg._send("direction must be above or below")
+        return
+    Decimal(price)
+    a = await c.alerts.create(
+        direction=direction, price=price, channels=["in_app"], symbol=sym,
+        idempotency_key="gap1-alert-" + uuid.uuid4().hex[:12])
+    tg._send(f"🔔 ALERT ARMED | {a.symbol} {a.direction} "
+             f"{num(pdec(a.price))} | {a.alert_id}")
 
 
 async def spike_setup(c, sym, mid, trade_usdt, tick):
@@ -1024,10 +1275,13 @@ async def main():
         raise SystemExit("API unreachable after 12 retries; supervisor will restart us")
     try:
         await c.wait_for_catalogs()
-        cfg = (await c.market_data.get_spot_config()).raw["pairs"]
-        pairs = {p["symbol"]: p for p in cfg
+        spot = (await c.market_data.get_spot_config()).raw
+        pairs = {p["symbol"]: p for p in spot["pairs"]
                  if p.get("quoteAsset") == QUOTE
                  and p.get("status") in ("PAIR_STATUS_ENABLED", "PAIR_STATUS_POST_ONLY")}
+        ASSETS.clear()
+        ASSETS.update({int(a["ledgerId"]): a["asset"]
+                       for a in spot.get("assets", []) if "ledgerId" in a})
         meta = {s: {"tick": Decimal(p["tickSize"]), "step": Decimal(p["stepSize"]),
                     "min_notional": Decimal(p.get("minNotionalQuote") or "0"),
                     "min_qty": Decimal(p.get("minQtyBase") or "0"),
@@ -1094,10 +1348,16 @@ async def main():
             if left:
                 notify("⚠️", "ORDERS STILL OPEN",
                        f"{len(left)} of our orders survived the sweep")
+            cancelled = await cancel_our_triggers(c)
+            if cancelled:
+                print(f"stale triggers cancelled: {cancelled}", flush=True)
             return held, True
 
         adopt, boot_ok = await resync("gap1-boot")
         await refresh_fees(c)
+        await refresh_dust(c, sweep=True)
+        await refresh_pnl(c)
+        await refresh_alerts(c)
 
         notify("🤖", "GAP HUNTER ONLINE",
                f"gap ≥ {GAP_MIN_PCT}% | depth ≥ {money(DEPTH_MIN_USD)} USDT | "
@@ -1115,6 +1375,9 @@ async def main():
         next_block_alert = 0.0
         sat = {"n": 0}
         next_fees = 0.0
+        next_dust = time.time() + DUST_REFRESH_SECONDS
+        next_pnl = time.time() + PNL_REFRESH_SECONDS
+        next_alerts = time.time() + ALERTS_REFRESH_SECONDS
         fees_seen = False
         last_deadman = 0.0
         last_equity_day = ""
@@ -1220,7 +1483,8 @@ async def main():
                     halted = True
                     try:
                         await c.orders.cancel_all(
-                            request_id="gap1-stop-" + uuid.uuid4().hex[:10])
+                            request_id="gap1-stop-" + uuid.uuid4().hex[:10],
+                            include_triggers=True)
                         await c.orders.cancel_all_after(
                             timeout_sec=0,
                             request_id="gap1-dms-" + uuid.uuid4().hex[:10])
@@ -1231,6 +1495,7 @@ async def main():
                            wallet())
                 tg.RUNTIME.update(tick=now, state="stopped")
                 beat(now)
+                await handle_pending(c)
                 await asyncio.sleep(2)
                 continue
             if halted:
@@ -1246,6 +1511,7 @@ async def main():
                 stall = now - last_wall
                 last_wall, last_mono = now, mono
                 beat(now)
+                await handle_pending(c)
                 if (gap > FREEZE_SECONDS or stall > STALL_SECONDS) and not pending_resync:
                     pending_resync = True
                     notify("❄️", "FREEZE DETECTED",
@@ -1259,6 +1525,7 @@ async def main():
                         adopt_q = list(held)
                         pos, state = {}, "idle"
                         next_scan = 0.0
+                        await refresh_dust(c, sweep=True)
                     now = time.time()
                 elif state == "idle" and adopt_q:
                     sym, qty = adopt_q.pop(0)
@@ -1465,7 +1732,8 @@ async def main():
                             elif hot and (ours or held):
                                 try:
                                     await c.orders.cancel_all(
-                                        request_id="gap1-hot-" + uuid.uuid4().hex[:10])
+                                        request_id="gap1-hot-" + uuid.uuid4().hex[:10],
+                                        include_triggers=True)
                                 except Exception:
                                     pass
                                 adopt_q.extend((r["symbol"] + "-" + QUOTE,
@@ -1607,7 +1875,24 @@ async def main():
                     price_est = pos.get("last_avg") or pos.get("ask_px") or Decimal(0)
                     if held > 0:
                         pos["seen"] = True
-                    if held <= 0 and not pos.get("seen"):
+                    armed = (pos.get("tp_tid") is not None
+                             or pos.get("oco_id") is not None)
+                    working = armed and held <= 0
+                    closed = False
+                    if working:
+                        tst = await trigger_state(c, pos)
+                        if tst == "completed":
+                            await cycle_done(sym, price_est)
+                            closed = True
+                        else:
+                            working = tst != "canceled"
+                            if not working:
+                                pos["tp_tid"] = pos["oco_id"] = None
+                    if closed:
+                        pass
+                    elif working:
+                        pass
+                    elif held <= 0 and not pos.get("seen"):
                         if now - pos.get("since", 0) < BALANCE_GRACE:
                             pass
                         else:
@@ -1618,16 +1903,19 @@ async def main():
                             dust[sym] = held
                         await cycle_done(sym, price_est)
                     elif pos["sell_cid"] is None:
-                        pos["qty"] = min(pos.get("qty") or held, held)
-                        placed = await place_sell(c, pos, meta)
-                        if placed:
-                            pos["too_small"] = False
-                        elif pos.get("too_small"):
-                            dust[sym] = held
-                            notify("⚠️", "DUST",
-                                   f"{sym} | {num(held)} left | too small to sell",
-                                   wallet(sym.split("-")[0]))
-                            pos, state = {}, "idle"
+                        if armed:
+                            pass
+                        else:
+                            pos["qty"] = min(pos.get("qty") or held, held)
+                            placed = await place_sell(c, pos, meta)
+                            if placed:
+                                pos["too_small"] = False
+                            elif pos.get("too_small"):
+                                dust[sym] = held
+                                notify("⚠️", "DUST",
+                                       f"{sym} | {num(held)} left | too small to sell",
+                                       wallet(sym.split("-")[0]))
+                                pos, state = {}, "idle"
                     else:
                         st, cum, avg = await order_state(c, sym, pos["sell_cid"], m["scale"])
                         if avg and avg > 0:
@@ -1710,6 +1998,15 @@ async def main():
                                f"{FEES[s0][1]}% taker",
                                f"gap floor {GAP_MIN_PCT}% | {len(FEES)} pairs "
                                f"| {wallet()}")
+                if now >= next_dust:
+                    next_dust = now + DUST_REFRESH_SECONDS
+                    await refresh_dust(c, sweep=bool(dust))
+                if now >= next_pnl:
+                    next_pnl = now + PNL_REFRESH_SECONDS
+                    await refresh_pnl(c)
+                if now >= next_alerts:
+                    next_alerts = now + ALERTS_REFRESH_SECONDS
+                    await refresh_alerts(c)
                 if DEADMAN_TIMEOUT > 0 and now - last_deadman >= DEADMAN_REFRESH:
                     last_deadman = now
                     await deadman_rearm(c)
