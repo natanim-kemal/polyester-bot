@@ -76,20 +76,35 @@ check("gap positions get 3x timeouts", monitor.GAP_TIMEOUT_MULT == 3.0,
 
 
 class FakeData:
+    def __init__(self, index=None):
+        self.index = index
+
     async def get_candles(self, **kw):
         return SimpleNamespace(candles=[
             SimpleNamespace(ts_sec=1, close="3610", is_closed=True),
             SimpleNamespace(ts_sec=2, close="3620.5", is_closed=True),
             SimpleNamespace(ts_sec=3, close="3630", is_closed=False)])
 
+    async def get_index_price_candles(self, **kw):
+        if self.index is None:
+            raise RuntimeError("index unavailable")
+        return SimpleNamespace(candles=[
+            SimpleNamespace(ts_sec=1, close=self.index, is_closed=True)])
 
-async def run_fair():
-    c = SimpleNamespace(market_data=FakeData())
+
+async def run_fair(index=None):
+    c = SimpleNamespace(market_data=FakeData(index))
     return await monitor.fair_close(c, "XAUT-USDT")
 
 
 check("fair price is the last closed candle", asyncio.run(run_fair()) == D("3620.5"),
       str(asyncio.run(run_fair())))
+check("a close index near the pair keeps the candle",
+      asyncio.run(run_fair("3615")) == D("3620.5"),
+      str(asyncio.run(run_fair("3615"))))
+check("an index far from the pair wins (the pair is off its reference)",
+      asyncio.run(run_fair("3500")) == D("3500"),
+      str(asyncio.run(run_fair("3500"))))
 
 print()
 print("PASS: gap guards reject fake books" if ok else "FAIL")

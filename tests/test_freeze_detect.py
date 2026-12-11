@@ -148,6 +148,18 @@ gns = {"frozen_seconds": frozen_seconds, "time": ft,
        "resync": fake_resync, "beat": beats.append,
        "wallet": lambda base=None: "USDT 100",
        "FREEZE_SECONDS": FREEZE_SECONDS, "STALL_SECONDS": STALL_SECONDS}
+
+async def fake_pending(c=None):
+    return None
+
+
+async def fake_dust(c=None, sweep=False):
+    return None
+
+
+gns["handle_pending"] = fake_pending
+gns["refresh_dust"] = fake_dust
+gns["c"] = None
 exec(compile(seg([top_func("notify")]), "<notify>", "exec"), gns)
 exec(compile(guard_src, "<freeze_guard>", "exec"), gns)
 guard = gns["guard"]
