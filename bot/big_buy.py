@@ -33,13 +33,16 @@ STEP = Decimal("0.00000001")
 FEE_BUFFER = Decimal("1.0015")
 
 CID = "man1-" + uuid.uuid4().hex[:16]
+ACCOUNT = os.environ["POLYESTER_ACCOUNT_ID"]
+if not ACCOUNT.startswith("acc_"):
+    ACCOUNT = "acc_" + ACCOUNT
 
 
 async def main():
     c = AsyncPolyester(environment=POLYESTER_TESTNET_ENVIRONMENT,
                        api_key_id=os.environ["POLYESTER_API_KEY_ID"],
                        api_private_key=os.environ["POLYESTER_ED25519_SEED"],
-                       default_account_id=os.environ["POLYESTER_ACCOUNT_ID"])
+                       default_account_id=ACCOUNT)
     try:
         await c.wait_for_catalogs()
         b = await c.balances.list()
