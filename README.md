@@ -33,7 +33,7 @@ polyester-bot setup
 or straight from the release tag:
 
 ```bash
-pip install "polyester-bot @ git+https://github.com/natanim-kemal/polyester-bot.git@v1.3.0"
+pip install "polyester-bot @ git+https://github.com/natanim-kemal/polyester-bot.git@v1.4.0"
 ```
 
 The wizard asks for your API key id + Ed25519 seed, derives the account id itself, and
@@ -122,10 +122,13 @@ for t in tests/test_*.py; do python "$t" || exit 1; done
 
 ## Release history
 
-- **v1.4.0** - polyester-sdk 0.34.0: OCO take-profit/stop-loss server-side exits, index-price fair
-  price guard, dust sweep at boot for balances under the adopt floor, `/pnl` from the exchange's
-  P&L and trading statistics, server-side price alerts (`/alert`, `/unalert`, `/alerts`),
-  trigger sweeps on stop/freeze, stale `gap1-` triggers cleaned on re-sync.
+- **v1.4.0** - polyester-sdk 0.35.0 (0.34 feature set plus continued API access): emergency dump on 20%
+  dislocation, `/stop` and `/start` with 24h persisted halt, fair-price and whole-book depth guards for gap
+  trades, USDC-only `/usdc-mode` with fee-buffered sizing and live toggle, spike setups from whole-book
+  liquidity, 5 USDT adopt floor, OCO take-profit/stop-loss exits, index-price fair price guard, dust sweep at
+  boot, `/pnl` from the exchange's P&L and trading statistics, server-side price alerts (`/alert`, `/unalert`,
+  `/alerts`), trigger sweeps on stop/freeze, stale `gap1-` triggers cleaned on re-sync, and simplified
+  scheduled keepalive.
 - **v1.3.0** - on-demand Telegram commands (/volume /vol /chase /status /balance /fees /help, slash-menu registered),
   volume fallback trades taker both sides, least-lossy (narrowest-spread) volume picks, chase park released after
   five calm minutes with score reset, buy chase backs off a persist window on failure, VIP quality
