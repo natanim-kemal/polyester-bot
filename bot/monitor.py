@@ -64,6 +64,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 KEY = os.environ.get("POLYESTER_API_KEY_ID", "")
 _SK = nacl.signing.SigningKey(bytes.fromhex(os.environ.get("POLYESTER_ED25519_SEED", "0" * 64)))
 ACCOUNT = os.environ.get("POLYESTER_ACCOUNT_ID", "")
+if ACCOUNT and not ACCOUNT.startswith("acc_"):
+    ACCOUNT = "acc_" + ACCOUNT
 
 QUOTE = "USDT"
 # Real per-pair fees, read from the exchange every 30 min (observed VIP3:
