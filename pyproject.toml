@@ -19,7 +19,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
-    "polyester-sdk==0.34.0",
+    "polyester-sdk==0.35.0",
     "pynacl>=1.5",
     "eth-account>=0.13",
 ]
